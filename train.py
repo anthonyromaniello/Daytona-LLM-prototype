@@ -1,3 +1,4 @@
+import os
 import time
 import torch
 from torch.utils.data import DataLoader, Dataset
@@ -59,9 +60,35 @@ def train():
     print(f"Training on device: {device}")
 
     # Hyperparameters
-    block_size = 128   # Sequence length per input sample
+    pretrained_checkpoint_path = "pretrained_weights.pth"  # from pretrain.py; optional
+    resume_from_pretrained = os.path.exists(pretrained_checkpoint_path)
+
+    if resume_from_pretrained:
+        # Reuse the exact architecture pretrain.py trained with -- a mismatched
+        # block_size/n_layer/etc. here would make the saved weights fail to load.
+        print(f"Found {pretrained_checkpoint_path}; fine-tuning on top of it "
+              f"instead of training from scratch.")
+        pretrained_ckpt = torch.load(pretrained_checkpoint_path, map_location="cpu")
+        model_config = pretrained_ckpt["config"]
+        block_size = model_config["block_size"]
+        # Fine-tuning should nudge the model gently, not overwrite what
+        # pretraining learned -- use a noticeably lower LR than pretraining's.
+        learning_rate = 5e-5
+    else:
+        print(f"No {pretrained_checkpoint_path} found; training the small "
+              f"model from scratch (see pretrain.py to pretrain first).")
+        model_config = dict(
+            vocab_size=50257,
+            block_size=128,
+            n_layer=4,     # 4 Transformer blocks
+            n_head=4,      # 4 Attention heads
+            n_embd=256,    # 256 Embedding dimension
+            dropout=0.1,
+        )
+        block_size = model_config["block_size"]
+        learning_rate = 5e-4
+
     batch_size = 16    # Samples per gradient update
-    learning_rate = 5e-4
     epochs = 1
     data_fraction = "20%"  # Fraction of Alpaca to train on; raise toward "100%"
                            # for better quality if your hardware is fast enough
@@ -72,16 +99,22 @@ def train():
     print(f"Dataset ready: {len(dataset):,} training windows, "
           f"{len(dataloader):,} batches/epoch")
 
-    # Initialize Model Architecture (Small configuration for fast training)
+    # Initialize Model Architecture
+    # Fine-tuning re-enables dropout (0.1) even when resuming from a
+    # pretrained checkpoint: pretraining used dropout=0 because its dataset
+    # is huge, but Alpaca (~6M tokens) is small enough that overfitting is a
+    # real risk again during fine-tuning.
     config = GPT3Config(
-        vocab_size=50257,
+        vocab_size=model_config["vocab_size"],
         block_size=block_size,
-        n_layer=4,     # 4 Transformer blocks
-        n_head=4,      # 4 Attention heads
-        n_embd=256,    # 256 Embedding dimension
-        dropout=0.1
+        n_layer=model_config["n_layer"],
+        n_head=model_config["n_head"],
+        n_embd=model_config["n_embd"],
+        dropout=0.1,
     )
     model = GPT3Model(config).to(device)
+    if resume_from_pretrained:
+        model.load_state_dict(pretrained_ckpt["model"])
 
     # Optimizer (AdamW is standard for modern Transformers)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)

@@ -1,2 +1,5 @@
 *.pth
+pretrain_data/
+wandb/
+
 .env

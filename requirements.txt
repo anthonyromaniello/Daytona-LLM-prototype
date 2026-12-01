@@ -3,3 +3,6 @@ transformers>=5.17.0
 datasets>=5.0.1
 fastapi>=0.141.1
 uvicorn[standard]>=0.54.0
+numpy
+tqdm
+# wandb is optional -- only needed if you set USE_WANDB = True in pretrain.py
