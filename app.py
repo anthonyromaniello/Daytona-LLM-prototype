@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from transformers import AutoTokenizer
 from model import GPT3Model, GPT3Config
+from prompt_utils import format_prompt
 
 app = FastAPI(title="GPT Engine Interface")
 
@@ -28,14 +29,20 @@ optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 async def chat_stream(request: Request):
     data = await request.json()
     prompt = data.get("prompt", "")
-    
-    input_ids = tokenizer.encode(prompt, return_tensors="pt")
+
+    # Wrap the raw user input in the same instruction/response template the
+    # model was trained on so it recognizes where to produce an answer.
+    input_ids = tokenizer.encode(format_prompt(prompt), return_tensors="pt")
 
     async def event_generator():
         current_ids = input_ids.clone()
         # Generate tokens sequentially and stream back
         for token_tensor in model.generate(current_ids, max_new_tokens=100, temperature=0.7, top_k=40):
             token_id = token_tensor.item()
+            # Stop once the model emits the end-of-text token, signalling it
+            # considers its response complete.
+            if token_id == tokenizer.eos_token_id:
+                break
             token_str = tokenizer.decode([token_id])
             current_ids = torch.cat((current_ids, token_tensor), dim=1)
             
