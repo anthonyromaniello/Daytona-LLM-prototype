@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 class GPT3Config:
     """Configurable model parameters. 
@@ -13,7 +14,16 @@ class GPT3Config:
         n_layer: int = 12,        # Number of transformer blocks (Scale up for larger models)
         n_head: int = 12,         # Number of attention heads
         n_embd: int = 768,        # Embedding dimension
-        dropout: float = 0.1
+        dropout: float = 0.1,
+        # Gradient checkpointing: instead of keeping every transformer block's
+        # intermediate activations in memory for the backward pass, keep only
+        # each block's *input* and recompute the rest during backward. Costs
+        # roughly 30% more compute per step, but cuts activation memory by a
+        # large factor -- on an 8GB GPU that is the difference between a
+        # micro-batch of 1-2 and a micro-batch of 8+ for a ~250M model.
+        # This is a training-time setting only; it does not change the
+        # weights, so checkpoints load fine with it on or off.
+        gradient_checkpointing: bool = False,
     ):
         self.vocab_size = vocab_size
         self.block_size = block_size
@@ -21,6 +31,22 @@ class GPT3Config:
         self.n_head = n_head
         self.n_embd = n_embd
         self.dropout = dropout
+        self.gradient_checkpointing = gradient_checkpointing
+
+
+# Named model sizes. Parameter counts include the (tied) 50257x n_embd token
+# embedding, which is ~38M of the total at n_embd=768 and ~51M at 1024.
+MODEL_PRESETS = {
+    # Original CPU-trained model (~16M params). Still what app.py falls back
+    # to for old weight files that were saved without a config.
+    "tiny": dict(block_size=128, n_layer=4, n_head=4, n_embd=256),
+    # GPT-2 small (~124M params).
+    "gpt2-small": dict(block_size=1024, n_layer=12, n_head=12, n_embd=768),
+    # Sized for an 8GB RTX 3070 (~253M params). Weights + grads + AdamW state
+    # take ~16 bytes/param (~4GB), leaving ~3GB for activations -- which only
+    # fits a useful micro-batch with gradient checkpointing enabled.
+    "rtx3070": dict(block_size=1024, n_layer=16, n_head=16, n_embd=1024),
+}
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config: GPT3Config):
@@ -51,13 +77,18 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
 
-        # Causal self-attention
-        att = (q @ k.transpose(-2, -1)) * (1.0 / (k.size(-1) ** 0.5))
-        att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
-        att = F.softmax(att, dim=-1)
-        att = F.dropout(att, p=self.dropout, training=self.training)
-        
-        y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+        # Causal self-attention. scaled_dot_product_attention computes the
+        # same softmax(QK^T/sqrt(d) + causal mask)V as the explicit version,
+        # but dispatches to a fused FlashAttention / memory-efficient kernel
+        # on CUDA that never materializes the (B, nh, T, T) attention matrix
+        # -- at T=1024 that matrix alone would be hundreds of MB per
+        # micro-batch. (The `bias` mask buffer above is unused now but kept
+        # so existing checkpoints, which contain it, still load.)
+        y = F.scaled_dot_product_attention(
+            q, k, v,
+            dropout_p=self.dropout if self.training else 0.0,
+            is_causal=True,
+        ) # (B, nh, T, hs)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # Re-assemble head outputs side-by-side
 
         return self.c_proj(y)
@@ -110,8 +141,15 @@ class GPT3Model(nn.Module):
         pos_emb = self.transformer.wpe(pos) # Position embeddings of shape (t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
 
+        use_ckpt = (self.config.gradient_checkpointing and self.training
+                    and torch.is_grad_enabled())
         for block in self.transformer.h:
-            x = block(x)
+            if use_ckpt:
+                # use_reentrant=False is the recommended implementation; RNG
+                # state is preserved so dropout masks match on recompute.
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
         x = self.transformer.ln_f(x)
 
         if targets is not None:
@@ -135,3 +173,23 @@ class GPT3Model(nn.Module):
             idx_next = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, idx_next), dim=1)
             yield idx_next
+
+
+def load_trained_model(path: str, device: str = "cpu") -> GPT3Model:
+    """Load weights saved by train.py for inference (app.py, textGenTest.py).
+
+    Current checkpoints are {"model": state_dict, "config": {...}}, so the
+    architecture is rebuilt to match whatever size was trained. Older files
+    were a bare state_dict of the "tiny" model, which is assumed as fallback.
+    """
+    ckpt = torch.load(path, map_location="cpu")
+    if isinstance(ckpt, dict) and "model" in ckpt and "config" in ckpt:
+        cfg = dict(ckpt["config"])
+        state_dict = ckpt["model"]
+    else:
+        cfg = dict(MODEL_PRESETS["tiny"])
+        state_dict = ckpt
+    cfg["gradient_checkpointing"] = False  # inference only
+    model = GPT3Model(GPT3Config(**cfg))
+    model.load_state_dict(state_dict)
+    return model.to(device).eval()

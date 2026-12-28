@@ -1,10 +1,11 @@
 import os
 import time
+import gpu_utils  # import before any CUDA use: sets allocator config
 import torch
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 from datasets import load_dataset
-from model import GPT3Model, GPT3Config
+from model import MODEL_PRESETS, GPT3Model, GPT3Config
 
 # -----------------------------------------------------------------------------
 # 1. Dataset & Tokenization Setup
@@ -57,7 +58,9 @@ def train():
         device = "mps"
     else:
         device = "cpu"
-    print(f"Training on device: {device}")
+    if device == "cuda":
+        gpu_utils.enable_fast_matmul()
+    print(f"Training on device: {device} ({gpu_utils.describe_gpu()})")
 
     # Hyperparameters
     pretrained_checkpoint_path = "pretrained_weights.pth"  # from pretrain.py; optional
@@ -77,27 +80,24 @@ def train():
     else:
         print(f"No {pretrained_checkpoint_path} found; training the small "
               f"model from scratch (see pretrain.py to pretrain first).")
-        model_config = dict(
-            vocab_size=50257,
-            block_size=128,
-            n_layer=4,     # 4 Transformer blocks
-            n_head=4,      # 4 Attention heads
-            n_embd=256,    # 256 Embedding dimension
-            dropout=0.1,
-        )
+        # 4 blocks, 4 heads, 256-dim, 128 context. Deliberately kept small:
+        # Alpaca alone (~6M tokens) is far too little data to train a
+        # bigger model from scratch -- use pretrain.py for the bigger presets.
+        model_config = dict(vocab_size=50257, **MODEL_PRESETS["tiny"])
         block_size = model_config["block_size"]
         learning_rate = 5e-4
 
-    batch_size = 16    # Samples per gradient update
+    batch_size = 16    # Effective samples per optimizer step. On CUDA this is
+                       # split into micro-batches sized to fit VRAM (see
+                       # gpu_utils.find_max_micro_batch) plus gradient
+                       # accumulation, so the training math is the same on
+                       # any GPU.
     epochs = 1
     data_fraction = "20%"  # Fraction of Alpaca to train on; raise toward "100%"
                            # for better quality if your hardware is fast enough
 
     # Load Data
     dataset, tokenizer = prepare_data(block_size=block_size, data_fraction=data_fraction)
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-    print(f"Dataset ready: {len(dataset):,} training windows, "
-          f"{len(dataloader):,} batches/epoch")
 
     # Initialize Model Architecture
     # Fine-tuning re-enables dropout (0.1) even when resuming from a
@@ -111,13 +111,47 @@ def train():
         n_head=model_config["n_head"],
         n_embd=model_config["n_embd"],
         dropout=0.1,
+        # Only worth its ~30% compute cost for the large pretrained models on
+        # a GPU; the tiny from-scratch model has activations to spare.
+        gradient_checkpointing=(device == "cuda" and resume_from_pretrained),
     )
     model = GPT3Model(config).to(device)
     if resume_from_pretrained:
         model.load_state_dict(pretrained_ckpt["model"])
+        del pretrained_ckpt  # free the CPU copy (includes optimizer state)
 
     # Optimizer (AdamW is standard for modern Transformers)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+
+    # Mixed precision on CUDA (see pretrain.py for a full explanation):
+    # bf16 on RTX 30-series and newer, fp16 + GradScaler on older cards.
+    use_amp = device == "cuda"
+    use_bf16 = use_amp and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and not use_bf16))
+
+    def autocast_ctx():
+        return torch.autocast(device_type="cuda" if use_amp else "cpu",
+                              dtype=amp_dtype, enabled=use_amp)
+
+    # VRAM-aware micro-batch: largest that fits, capped at batch_size.
+    if device == "cuda":
+        print("Probing GPU for the largest micro-batch that fits...")
+        probed = gpu_utils.find_max_micro_batch(
+            model, optimizer, block_size, config.vocab_size, device,
+            autocast_ctx, max_batch=batch_size,
+        )
+    else:
+        probed = batch_size
+    micro_batch, grad_accum_steps = gpu_utils.plan_batches(probed, batch_size)
+    print(f"Micro-batch {micro_batch} x {grad_accum_steps} accumulation steps "
+          f"= {micro_batch * grad_accum_steps} samples per optimizer step")
+
+    dataloader = DataLoader(dataset, batch_size=micro_batch, shuffle=True,
+                            drop_last=True, pin_memory=(device == "cuda"))
+    steps_per_epoch = len(dataloader) // grad_accum_steps
+    print(f"Dataset ready: {len(dataset):,} training windows, "
+          f"{steps_per_epoch:,} optimizer steps/epoch")
 
     model.train()
     print("Starting training loop... (press Ctrl+C at any time to stop early and save progress)")
@@ -127,31 +161,41 @@ def train():
     window_start = time.time()
     try:
         for epoch in range(epochs):
-            total_loss = 0.0
-            for step, (x, y) in enumerate(dataloader):
-                x, y = x.to(device), y.to(device)
-
-                # Forward pass: Compute predictions and Cross-Entropy Loss
-                logits, loss = model(x, targets=y)
-
-                # Backward pass: Compute gradients and update model weights
+            data_iter = iter(dataloader)
+            for step in range(steps_per_epoch):
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
+                step_loss = 0.0
+                # Gradient accumulation: several micro-batches contribute to
+                # one optimizer step (grad_accum_steps is 1 when the whole
+                # batch fits in memory at once).
+                for _ in range(grad_accum_steps):
+                    x, y = next(data_iter)
+                    x = x.to(device, non_blocking=True)
+                    y = y.to(device, non_blocking=True)
+
+                    # Forward pass: Compute predictions and Cross-Entropy Loss
+                    with autocast_ctx():
+                        _, loss = model(x, targets=y)
+                        loss = loss / grad_accum_steps
+
+                    # Backward pass: accumulate gradients
+                    scaler.scale(loss).backward()
+                    step_loss += loss.item()
 
                 # Gradient clipping to prevent exploding gradients
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-                optimizer.step()
-
-                total_loss += loss.item()
+                scaler.step(optimizer)
+                scaler.update()
 
                 if step % log_interval == 0:
                     elapsed = time.time() - window_start
                     steps_per_sec = log_interval / elapsed if step > 0 else 1 / elapsed
                     window_start = time.time()
                     print(
-                        f"Epoch {epoch+1} | Step {step}/{len(dataloader)} | "
-                        f"Loss: {loss.item():.4f} | {steps_per_sec:.2f} steps/sec"
+                        f"Epoch {epoch+1} | Step {step}/{steps_per_epoch} | "
+                        f"Loss: {step_loss:.4f} | {steps_per_sec:.2f} steps/sec"
                     )
     except KeyboardInterrupt:
         print("\nTraining interrupted by user. Saving current weights before exiting...")
@@ -159,7 +203,11 @@ def train():
     # -----------------------------------------------------------------------------
     # 3. Save Trained Weights
     # -----------------------------------------------------------------------------
-    torch.save(model.state_dict(), save_path)
+    # Save the architecture alongside the weights so app.py/textGenTest.py
+    # can rebuild the right model size (see model.load_trained_model).
+    arch = {k: getattr(config, k)
+            for k in ("vocab_size", "block_size", "n_layer", "n_head", "n_embd")}
+    torch.save({"model": model.state_dict(), "config": arch}, save_path)
     print(f"Model weights saved to '{save_path}'")
 
 if __name__ == "__main__":

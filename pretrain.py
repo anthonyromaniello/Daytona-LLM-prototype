@@ -14,7 +14,12 @@ training a bigger model on a much bigger dataset:
     math per second and uses less VRAM, at a small, usually-negligible cost
     in numeric precision.
   - EFFECTIVE BATCH SIZE: uses "gradient accumulation" to simulate a much
-    bigger batch size than would otherwise fit in your GPU's memory.
+    bigger batch size than would otherwise fit in your GPU's memory. The
+    micro-batch size is found automatically by probing the GPU's free VRAM
+    (see gpu_utils.py), so the same script adapts to an 8GB or 24GB card.
+  - GRADIENT CHECKPOINTING: trades ~30% extra compute for a large cut in
+    activation memory, which is what lets a ~250M-param model train with a
+    useful micro-batch on an 8GB RTX 3070.
   - LEARNING RATE: ramps the learning rate up at the start ("warmup") and
     gradually decreases it over the whole run ("cosine decay"), instead of
     using one fixed value the whole time -- this is standard practice for
@@ -39,9 +44,11 @@ import os
 import time
 
 import numpy as np
+
+import gpu_utils  # import before any CUDA use: sets allocator config
 import torch
 
-from model import GPT3Config, GPT3Model
+from model import MODEL_PRESETS, GPT3Config, GPT3Model
 
 # -----------------------------------------------------------------------------
 # Configuration -- edit these before running
@@ -49,17 +56,21 @@ from model import GPT3Config, GPT3Model
 DATA_DIR = "pretrain_data"  # must match OUTPUT_DIR in prepare_pretraining_data.py
 CHECKPOINT_PATH = "pretrained_weights.pth"  # where we save/resume progress
 
-# Model size -- GPT-2 "small" (~124M params): 12 transformer blocks, each
-# with 12 attention heads, working in a 768-dimensional embedding space,
-# able to see up to 1024 tokens of context at once. If you hit out-of-memory
-# errors on your GPU, try a smaller tier instead, e.g.
-# n_layer=8, n_head=8, n_embd=512, block_size=512 (~50M params).
+# Model size -- pick one of model.MODEL_PRESETS:
+#   "rtx3070"    ~253M params: 16 blocks, 16 heads, 1024-dim, 1024 context.
+#                Sized for an 8GB card; needs GRADIENT_CHECKPOINTING = True.
+#   "gpt2-small" ~124M params: 12 blocks, 12 heads, 768-dim, 1024 context.
+#                About 2x faster per token -- a better choice if you want a
+#                well-trained model in days rather than weeks (see TOKEN_BUDGET).
+# NOTE: changing the preset makes an existing pretrained_weights.pth
+# incompatible (different weight shapes) -- move/delete it first.
+MODEL_PRESET = "rtx3070"
+GRADIENT_CHECKPOINTING = True  # see GPT3Config in model.py for the tradeoff
+
 config = GPT3Config(
     vocab_size=50257,
-    block_size=1024,
-    n_layer=12,
-    n_head=12,
-    n_embd=768,
+    **MODEL_PRESETS[MODEL_PRESET],
+    gradient_checkpointing=GRADIENT_CHECKPOINTING,
     # Dropout randomly "turns off" some neurons during training, as a defense
     # against overfitting (the model memorizing training data instead of
     # learning generalizable patterns). We set it to 0 here because
@@ -70,26 +81,38 @@ config = GPT3Config(
     dropout=0.0,
 )
 
-BATCH_SIZE = 12        # "micro-batch" size: how many (input, target) sequences
+BATCH_SIZE = "auto"    # "micro-batch" size: how many (input, target) sequences
                        # we actually run through the model and GPU at once.
                        # This is the number limited by your GPU's VRAM.
-GRAD_ACCUM_STEPS = 40  # See the "gradient accumulation" explanation below the
-                       # training loop. Effective batch size per optimizer
-                       # step = BATCH_SIZE * GRAD_ACCUM_STEPS * block_size
-                       # tokens (12 * 40 * 1024 ~= 0.49M tokens/step), which
-                       # matches the batch size GPT-2's original training
-                       # recipe used.
+                       # "auto" probes the GPU at startup for the largest
+                       # size that fits (leaving VRAM_HEADROOM free); set an
+                       # int to force a specific value.
+MAX_BATCH_SIZE = 64    # upper limit for the "auto" probe
+VRAM_HEADROOM = 0.10   # fraction of free VRAM the probe leaves unused, so a
+                       # long run doesn't OOM if your desktop/browser grabs
+                       # a bit more GPU memory later. Raise if you still OOM.
+TOKENS_PER_STEP = 262_144  # Target effective batch per optimizer step, in
+                       # tokens (256 sequences of 1024). The gradient
+                       # accumulation count is derived from this and the
+                       # micro-batch size -- see the "gradient accumulation"
+                       # explanation in the training loop. GPT-2 used ~0.5M;
+                       # half that is a reasonable single-GPU choice and
+                       # halves the wall-clock time per step.
 
-MAX_STEPS = 600_000    # Number of optimizer steps to run before stopping
-                       # automatically. This matches GPT-2's original token
-                       # budget (600,000 steps * ~0.49M tokens/step ~= 300B
-                       # tokens seen total, including repeats, since
-                       # OpenWebText itself is "only" ~9B tokens). Treat this
-                       # as a safety ceiling, not a target you must reach --
-                       # with a multi-day time budget, you'll likely stop
-                       # manually (Ctrl+C) once the validation loss printed
-                       # below stops improving meaningfully between checks.
-EVAL_INTERVAL = 500    # How often (in optimizer steps) to pause and measure
+TOKEN_BUDGET = 5_000_000_000  # Total training tokens the LR schedule is laid
+                       # out for (~20 tokens per parameter for the rtx3070
+                       # preset, the "compute-optimal" ratio). On a 3070,
+                       # expect very roughly 2-4.5k tokens/sec for this preset
+                       # (an unmeasured estimate: ~2.3 GFLOP/token with
+                       # checkpointing, at 25-50% of the card's ~20 TFLOPS
+                       # bf16 peak), i.e. ~2-4 weeks for the full budget.
+                       # Check the tok/s this script prints after startup:
+                       # days = TOKEN_BUDGET / tok_per_sec / 86400. Lower the
+                       # budget for a shorter run; the cosine decay then
+                       # finishes sooner.
+                       # (For gpt2-small, ~2.5B is the equivalent budget.)
+MAX_STEPS = TOKEN_BUDGET // TOKENS_PER_STEP  # optimizer steps, derived
+EVAL_INTERVAL = 250    # How often (in optimizer steps) to pause and measure
                        # train/validation loss, and possibly save a checkpoint.
 EVAL_ITERS = 50        # How many random batches to average together for each
                        # loss measurement -- averaging many batches gives a
@@ -107,7 +130,8 @@ EVAL_ITERS = 50        # How many random batches to average together for each
 # smaller, more precise refinements instead of overshooting a good solution.
 LEARNING_RATE = 6e-4       # peak LR, reached at the end of warmup
 MIN_LEARNING_RATE = 6e-5   # floor LR the cosine decay settles at (10% of peak)
-WARMUP_STEPS = 2000        # how many steps to linearly ramp LR up over
+WARMUP_STEPS = 700         # how many steps to linearly ramp LR up over
+                           # (~180M tokens at TOKENS_PER_STEP)
 WEIGHT_DECAY = 0.1         # mild penalty on large weights, encourages simpler/
                            # more generalizable solutions (standard for AdamW)
 GRAD_CLIP = 1.0            # caps how large a single gradient update can be,
@@ -118,7 +142,7 @@ USE_WANDB = False  # set True after `pip install wandb` + `wandb login` to get
                    # local terminal log -- handy for a run that takes days.
 
 
-def get_batch(split, device):
+def get_batch(split, device, batch_size):
     """Sample one random batch of (input, target) sequence windows directly
     off the memory-mapped token file on disk -- this is the piece that lets
     us "train on" a dataset far bigger than our RAM.
@@ -130,7 +154,7 @@ def get_batch(split, device):
         a numpy array (`data`) without actually loading its contents into
         RAM yet -- the OS loads small chunks of the file into memory lazily,
         on demand, only for the parts we actually index into below.
-      - We pick BATCH_SIZE random starting positions (`ix`) within the file.
+      - We pick batch_size random starting positions (`ix`) within the file.
       - For each starting position `i`, `x` is the block_size tokens
         starting there (the model's input), and `y` is the exact same
         window shifted one token to the right (what the model should
@@ -148,7 +172,7 @@ def get_batch(split, device):
     """
     filename = os.path.join(DATA_DIR, f"{split}.bin")
     data = np.memmap(filename, dtype=np.uint16, mode="r")
-    ix = torch.randint(len(data) - config.block_size, (BATCH_SIZE,))
+    ix = torch.randint(len(data) - config.block_size, (batch_size,))
     x = torch.stack([torch.from_numpy(data[i : i + config.block_size].astype(np.int64)) for i in ix])
     y = torch.stack([torch.from_numpy(data[i + 1 : i + 1 + config.block_size].astype(np.int64)) for i in ix])
     if device == "cuda":
@@ -192,7 +216,7 @@ def get_lr(step):
 @torch.no_grad()  # disables gradient tracking for this whole function -- we're
                    # only measuring loss here, not training, so there's no need
                    # to waste memory/compute recording how to backpropagate
-def estimate_loss(model, device, autocast_ctx):
+def estimate_loss(model, device, autocast_ctx, batch_size):
     """Get a steadier read on how the model is doing by averaging its loss
     over EVAL_ITERS random batches, for both the training set and the held-
     out validation set, rather than trusting any single batch's loss (which
@@ -215,7 +239,7 @@ def estimate_loss(model, device, autocast_ctx):
     for split in ("train", "val"):
         losses = torch.zeros(EVAL_ITERS)
         for i in range(EVAL_ITERS):
-            x, y = get_batch(split, device)
+            x, y = get_batch(split, device, batch_size)
             with autocast_ctx():
                 _, loss = model(x, targets=y)
             losses[i] = loss.item()
@@ -253,10 +277,12 @@ def save_checkpoint(model, optimizer, step, best_val_loss):
 def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device != "cuda":
-        print("WARNING: no CUDA GPU detected. Pretraining a 124M-parameter "
-              "model on CPU would take an impractical amount of time -- "
+        print("WARNING: no CUDA GPU detected. Pretraining a model this size "
+              "on CPU would take an impractical amount of time -- "
               "double check your PyTorch/CUDA install before continuing.")
-    print(f"Training on device: {device}")
+    else:
+        gpu_utils.enable_fast_matmul()
+    print(f"Training on device: {device} ({gpu_utils.describe_gpu()})")
 
     # --- Mixed precision setup ---
     # Normally, PyTorch computes everything in 32-bit floating point
@@ -300,6 +326,9 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda" and not use_bf16))
 
     model = GPT3Model(config).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model: preset '{MODEL_PRESET}', {n_params / 1e6:.0f}M params, "
+          f"gradient checkpointing {'on' if config.gradient_checkpointing else 'off'}")
     # AdamW is the standard optimizer for training transformers. betas=(0.9,
     # 0.95) and weight_decay=0.1 are the specific values from GPT-2/GPT-3's
     # published training recipes (the defaults in most libraries are
@@ -319,18 +348,50 @@ def main():
     if os.path.exists(CHECKPOINT_PATH):
         print(f"Found existing checkpoint at {CHECKPOINT_PATH}, resuming...")
         ckpt = torch.load(CHECKPOINT_PATH, map_location=device)
+        arch_keys = ("vocab_size", "block_size", "n_layer", "n_head", "n_embd")
+        saved = {k: ckpt["config"][k] for k in arch_keys}
+        current = {k: getattr(config, k) for k in arch_keys}
+        if saved != current:
+            raise SystemExit(
+                f"{CHECKPOINT_PATH} was trained with {saved}, but MODEL_PRESET "
+                f"'{MODEL_PRESET}' is {current}. Set MODEL_PRESET back to match, "
+                f"or move the old checkpoint aside to start a new run."
+            )
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         start_step = ckpt["step"] + 1
         best_val_loss = ckpt.get("best_val_loss", float("inf"))
         print(f"Resumed at step {start_step}, best_val_loss so far: {best_val_loss:.4f}")
 
+    # --- VRAM-aware batch sizing ---
+    # Done after loading any checkpoint, so resumed optimizer state is
+    # already on the GPU and counted by the probe.
+    if BATCH_SIZE == "auto" and device == "cuda":
+        print("Probing GPU for the largest micro-batch that fits...")
+        probed = gpu_utils.find_max_micro_batch(
+            model, optimizer, config.block_size, config.vocab_size, device,
+            autocast_ctx, max_batch=MAX_BATCH_SIZE, headroom=VRAM_HEADROOM,
+        )
+    elif BATCH_SIZE == "auto":
+        probed = 4  # CPU fallback; CPU pretraining isn't realistic anyway
+    else:
+        probed = int(BATCH_SIZE)
+    target_seqs = max(1, TOKENS_PER_STEP // config.block_size)
+    batch_size, grad_accum_steps = gpu_utils.plan_batches(probed, target_seqs)
+    tokens_per_step = batch_size * grad_accum_steps * config.block_size
+    print(f"Micro-batch {batch_size} x {grad_accum_steps} accumulation steps "
+          f"= {tokens_per_step:,} tokens per optimizer step "
+          f"({MAX_STEPS:,} steps planned)")
+
     if USE_WANDB:
         import wandb
-        wandb.init(project="gpt3-pretrain", config=vars(config))
+        wandb.init(project="gpt3-pretrain",
+                   config={**vars(config), "batch_size": batch_size,
+                           "grad_accum_steps": grad_accum_steps})
 
     print("Starting pretraining loop... (Ctrl+C saves a checkpoint before exiting)")
     t0 = time.time()
+    last_log_time, last_log_step = t0, start_step
     step = start_step
     try:
         for step in range(start_step, MAX_STEPS):
@@ -347,30 +408,30 @@ def main():
             optimizer.zero_grad(set_to_none=True)
 
             # --- Gradient accumulation ---
-            # Our GPU can only fit BATCH_SIZE=12 sequences through the model
-            # at once, but GPT-2's training recipe calls for a much bigger
-            # *effective* batch size (~0.49M tokens). Gradient accumulation
-            # is the trick that reconciles these: we run GRAD_ACCUM_STEPS
+            # Our GPU can only fit `batch_size` sequences through the model
+            # at once (found by the VRAM probe above), but we want a much
+            # bigger *effective* batch (TOKENS_PER_STEP). Gradient accumulation
+            # is the trick that reconciles these: we run grad_accum_steps
             # separate small (micro-)batches through the model one after
             # another, and for each one call .backward() to accumulate
             # (literally: add onto) its gradients into the same gradient
             # buffers, WITHOUT calling optimizer.step() in between. Only
-            # after all GRAD_ACCUM_STEPS micro-batches have contributed
+            # after all grad_accum_steps micro-batches have contributed
             # their gradients do we call optimizer.step() once, below,
             # updating the weights using the combined gradient from all of
             # them -- mathematically equivalent to having run one single
-            # big batch of size BATCH_SIZE * GRAD_ACCUM_STEPS, just spread
+            # big batch of size batch_size * grad_accum_steps, just spread
             # out over time to fit in limited GPU memory.
-            # We divide the loss by GRAD_ACCUM_STEPS before each .backward()
+            # We divide the loss by grad_accum_steps before each .backward()
             # call so that, once all the contributions are added together,
             # the total matches what you'd get from averaging over the full
-            # effective batch (rather than summing GRAD_ACCUM_STEPS full-size
+            # effective batch (rather than summing grad_accum_steps full-size
             # losses, which would make the gradient far too large).
-            for _ in range(GRAD_ACCUM_STEPS):
-                x, y = get_batch("train", device)
+            for _ in range(grad_accum_steps):
+                x, y = get_batch("train", device, batch_size)
                 with autocast_ctx():
                     _, loss = model(x, targets=y)
-                    loss = loss / GRAD_ACCUM_STEPS
+                    loss = loss / grad_accum_steps
                 # scaler.scale(loss) multiplies the loss by a large factor
                 # before backpropagating (only has an effect when using
                 # fp16 -- a no-op under bf16/CPU), to avoid small gradient
@@ -399,9 +460,17 @@ def main():
             # safely possible). No-op under bf16/CPU.
             scaler.update()
 
+            if step % 10 == 0:
+                now = time.time()
+                if step > start_step:
+                    tok_per_sec = tokens_per_step * (step - last_log_step) / (now - last_log_time)
+                    print(f"step {step} | loss {loss.item() * grad_accum_steps:.4f} | "
+                          f"{tok_per_sec:,.0f} tok/s")
+                last_log_time, last_log_step = now, step
+
             # --- Periodic evaluation + checkpointing ---
             if step % EVAL_INTERVAL == 0 or step == MAX_STEPS - 1:
-                losses = estimate_loss(model, device, autocast_ctx)
+                losses = estimate_loss(model, device, autocast_ctx, batch_size)
                 elapsed = time.time() - t0
                 print(
                     f"step {step} | train loss {losses['train']:.4f} | "

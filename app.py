@@ -4,7 +4,7 @@ import torch
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from transformers import AutoTokenizer
-from model import GPT3Model, GPT3Config
+from model import load_trained_model
 from prompt_utils import format_prompt
 
 app = FastAPI(title="GPT Engine Interface")
@@ -12,16 +12,11 @@ app = FastAPI(title="GPT Engine Interface")
 # Initialize Tokenizer
 tokenizer = AutoTokenizer.from_pretrained("gpt2")
 
-# 1. Instantiate the matching model configuration
-config = GPT3Config(block_size=128, n_layer=4, n_head=4, n_embd=256)
-model = GPT3Model(config)
-
-# 2. Load the state dictionary saved from train.py
-state_dict = torch.load("gpt3_trained_weights.pth", map_location="cpu")
-model.load_state_dict(state_dict)
-
-# 3. Set model to evaluation mode (disables dropout layers)
-model.eval()
+# Load the weights saved by train.py. The model size (tiny, gpt2-small,
+# rtx3070, ...) is read from the checkpoint, and the model is put in
+# evaluation mode (disables dropout layers).
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = load_trained_model("gpt3_trained_weights.pth", device=device)
 
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
@@ -32,7 +27,7 @@ async def chat_stream(request: Request):
 
     # Wrap the raw user input in the same instruction/response template the
     # model was trained on so it recognizes where to produce an answer.
-    input_ids = tokenizer.encode(format_prompt(prompt), return_tensors="pt")
+    input_ids = tokenizer.encode(format_prompt(prompt), return_tensors="pt").to(device)
 
     async def event_generator():
         current_ids = input_ids.clone()
