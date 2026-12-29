@@ -5,9 +5,11 @@ A tiny, from-scratch GPT-style language model (custom PyTorch implementation) wi
 - [model.py](./model.py) — the GPT architecture (causal self-attention, transformer blocks).
 - [prompt_utils.py](./prompt_utils.py) — shared instruction/response prompt template used by both training and inference.
 - [prepare_pretraining_data.py](./prepare_pretraining_data.py) — *(optional)* downloads a general-text corpus and tokenizes it into binary files for pretraining. CPU-only; can run on a different machine than the one you train on.
-- [pretrain.py](./pretrain.py) — *(optional)* pretrains a larger GPT from scratch on that general-text corpus. Needs a GPU; produces `pretrained_weights.pth`.
-- [train.py](./train.py) — trains the model on the [Alpaca](https://huggingface.co/datasets/tatsu-lab/alpaca) instruction/response dataset and saves weights to `gpt3_trained_weights.pth`. Automatically builds on top of `pretrained_weights.pth` if present, otherwise trains a small model from scratch.
-- [app.py](./app.py) — a FastAPI web server with a simple chat UI that streams generated tokens from the trained model.
+- [pretrain.py](./pretrain.py) — *(optional)* pretrains a larger GPT from scratch on that general-text corpus. Needs a GPU; produces `models/pretrained_weights.pth`.
+- [train.py](./train.py) — trains the model on the [Alpaca](https://huggingface.co/datasets/tatsu-lab/alpaca) instruction/response dataset and saves each run to `models/<RUN_NAME>.pth`. Automatically builds on top of `models/pretrained_weights.pth` if present, otherwise trains a small model from scratch.
+- [app.py](./app.py) — a FastAPI server that streams generated tokens and provides an API for listing and switching between the models in `models/`.
+- [frontend/](./frontend) — the React chat interface (workbench) for chatting with and switching between models.
+- [model_manager.py](./model_manager.py) / [checkpoints.py](./checkpoints.py) — model registry (one model loaded at a time) and shared checkpoint paths/metadata.
 - [textGenTest.py](./textGenTest.py) — a minimal CLI script to sanity-check generation without the web server.
 
 > **Why Alpaca instead of a story dataset?** Earlier versions of this project trained on [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories), which only teaches the model to continue story-like text — it has no idea how to *answer* a question. Alpaca is a set of instruction/response pairs (`"### Instruction:\n...\n\n### Response:\n..."`), so the model instead learns to produce a response to whatever instruction/question it's given. `app.py` and `textGenTest.py` wrap your input in that same template before feeding it to the model (via [prompt_utils.py](./prompt_utils.py)), and generation stops at the model's learned end-of-response token.
@@ -72,8 +74,8 @@ What this does:
 - Uses **gradient checkpointing** (`GRADIENT_CHECKPOINTING = True`): recomputes each transformer block's activations during the backward pass instead of storing them, trading ~30% extra compute for far less VRAM. Attention uses PyTorch's fused FlashAttention kernel, so the 1024×1024 attention matrix is never stored either.
 - **Sizes batches to your VRAM automatically** (`BATCH_SIZE = "auto"`): at startup it runs real forward/backward passes to find the largest micro-batch that fits in free VRAM. It sets aside room for the AdamW optimizer state and keeps `VRAM_HEADROOM` (10%) spare for your desktop. Gradient accumulation then fills out each optimizer step to `TOKENS_PER_STEP` (262,144 tokens). The chosen split is printed, e.g. `Micro-batch 6 x 43 accumulation steps`. Set `BATCH_SIZE` to an integer to override.
 - Uses mixed precision (bf16 if your GPU supports it, otherwise fp16) and a learning-rate warmup + cosine-decay schedule over `TOKEN_BUDGET` tokens (default 5B, ~20 tokens/param for the `rtx3070` preset).
-- Every 500 steps, estimates train/validation loss and — only if validation loss improved — saves a checkpoint to `pretrained_weights.pth` (model weights + optimizer state + step count + model config, so it can resume later).
-- **Press Ctrl+C any time** to stop and save your current progress; re-running `python pretrain.py` automatically resumes from `pretrained_weights.pth` where it left off.
+- Every 500 steps, estimates train/validation loss and — only if validation loss improved — saves a checkpoint to `models/pretrained_weights.pth` (model weights + optimizer state + step count + model config, so it can resume later).
+- **Press Ctrl+C any time** to stop and save your current progress; re-running `python pretrain.py` automatically resumes from `models/pretrained_weights.pth` where it left off.
 
 **This is a multi-day run by design.** It prints tokens/sec every 10 steps; multiply that out against `TOKEN_BUDGET` to estimate total time, and lower `TOKEN_BUDGET` for a shorter run (the LR schedule adapts). Watch the printed `val loss`: once it stops improving meaningfully between checkpoints, stop the run — you already have the best checkpoint saved. Changing `MODEL_PRESET` makes an existing `pretrained_weights.pth` incompatible; the script stops with a clear message rather than crashing on a shape mismatch.
 
@@ -81,7 +83,7 @@ What this does:
 
 ## 4. Fine-tune on Alpaca
 
-> **Note:** `gpt3_trained_weights.pth` is excluded from git (see [.gitignore](./.gitignore)), so you need to train the model yourself before running the app. If you already have a `gpt3_trained_weights.pth` from before the Alpaca switch, **retrain it** — weights trained on the old TinyStories pipeline don't understand the instruction/response prompt format and will just continue a story instead of answering.
+> **Note:** `models/` is excluded from git (see [.gitignore](./.gitignore)), so you need to train a model yourself before running the app. Checkpoints from older versions of this project that were saved in the project root (`gpt3_trained_weights.pth`, `pretrained_weights.pth`) must be moved into `models/` to be found. If you have a `gpt3_trained_weights.pth` from before the Alpaca switch, **retrain it** — weights trained on the old TinyStories pipeline don't understand the instruction/response prompt format and will just continue a story instead of answering.
 
 ```powershell
 python train.py
@@ -89,12 +91,12 @@ python train.py
 
 This will:
 1. Download the `gpt2` tokenizer and the Alpaca dataset from Hugging Face.
-2. **If `pretrained_weights.pth` exists** (from step 3b), load it and continue training with a lower learning rate and dropout re-enabled — this is the fine-tuning stage. **Otherwise**, train the small 4-layer/4-head/256-dim model from scratch, same as before.
-3. Save the resulting weights **and model config** to `gpt3_trained_weights.pth` in the project root (this is always the file `app.py`/`textGenTest.py` load — they rebuild whichever model size was trained, and still accept older weight files from the tiny CPU model).
+2. **If `models/pretrained_weights.pth` exists** (from step 3b), load it and continue training with a lower learning rate and dropout re-enabled — this is the fine-tuning stage. **Otherwise**, train the small 4-layer/4-head/256-dim model from scratch, same as before.
+3. Save the resulting weights, model config and run metadata to `models/<RUN_NAME>.pth`, plus a `models/<RUN_NAME>.json` metadata sidecar. `RUN_NAME` defaults to a timestamp (`alpaca-YYYYMMDD-HHMMSS`); set the `RUN_NAME` environment variable to choose one. Earlier runs are kept, and any of them can be selected in the chat app.
 
 On a CUDA GPU, `train.py` also uses mixed precision and splits `batch_size` (16) into VRAM-sized micro-batches plus gradient accumulation. When fine-tuning a pretrained model, it also enables gradient checkpointing.
 
-Training speed depends heavily on your CPU/GPU; `train.py` prints `steps/sec` every 100 steps so you can gauge progress — watch the first log line and extrapolate before committing to a long run. You can safely press **Ctrl+C** at any time to stop early — the weights accumulated so far are still saved to `gpt3_trained_weights.pth`. By default `data_fraction = "20%"` in [train.py](./train.py) to keep a first run reasonably bounded; raise it toward `"100%"` for more diverse (likely higher-quality) training if your hardware is fast enough, or lower it (e.g. `"5%"`) if even 20% is too slow.
+Training speed depends heavily on your CPU/GPU; `train.py` prints `steps/sec` every 100 steps so you can gauge progress — watch the first log line and extrapolate before committing to a long run. You can safely press **Ctrl+C** at any time to stop early — the weights accumulated so far are still saved (marked `interrupted` in the metadata). By default `data_fraction = "20%"` in [train.py](./train.py) to keep a first run reasonably bounded; raise it toward `"100%"` for more diverse (likely higher-quality) training if your hardware is fast enough, or lower it (e.g. `"5%"`) if even 20% is too slow.
 
 ### Optional: raise Hugging Face Hub rate limits
 
@@ -104,9 +106,9 @@ Downloading the public `gpt2` tokenizer anonymously works fine, but if you hit r
 $env:HF_TOKEN = "hf_your_token_here"
 ```
 
-You do **not** need to upload your trained model to Hugging Face to run this project — `gpt3_trained_weights.pth` is loaded locally.
+You do **not** need to upload your trained model to Hugging Face to run this project — checkpoints in `models/` are loaded locally.
 
-## 5. Run the web app
+## 5. Run the API server
 
 ```powershell
 uvicorn app:app --reload
@@ -114,7 +116,62 @@ uvicorn app:app --reload
 
 > If PowerShell reports `Program 'uvicorn.exe' failed to run: An Application Control policy has blocked this file`, run it as a module through the already-trusted Python interpreter instead: `python -m uvicorn app:app --reload`.
 
-Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser and start chatting. Responses stream in token-by-token via Server-Sent Events from the `/api/chat` endpoint.
+This starts the API on [http://127.0.0.1:8000](http://127.0.0.1:8000) (interactive API docs at `/docs`). The chat interface is a separate React app — see step 6. Responses stream in token-by-token via Server-Sent Events from the `/api/chat` endpoint.
+
+The server starts with no model loaded. A chat request names a model (or defaults to the newest instruction-tuned checkpoint), and that model is loaded automatically if needed — only one model is held in memory at a time, so switching unloads the previous one. API:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/models` | List checkpoints in `models/` with metadata, and which is loaded |
+| `POST /api/models/load` `{"model": id}` | Preload a model |
+| `POST /api/models/unload` | Free the loaded model |
+| `POST /api/models/rescan` | Pick up new checkpoints without restarting |
+| `POST /api/prompt/preview` `{"prompt", "model"?, "mode"?}` | The exact formatted prompt and its token count vs the context window (tokenizer only; nothing is loaded) |
+| `POST /api/chat` `{"prompt", "model"?, "mode"?, "max_new_tokens"?, "temperature"?, "top_k"?, "seed"?}` | Stream a response: `status` events (`queued`/`loading`/`loaded`/`generating`), then `token` events, then `done` (or `error`) |
+
+`mode` is `instruct` (wrap in the Alpaca template) or `raw` (plain continuation); it defaults to the checkpoint's own `prompt_mode` — `raw` for `pretrain.py` base models.
+
+## 6. Run the chat interface
+
+The chat interface is a React app in [frontend/](./frontend) (roadmap: [docs/frontend-plan.md](./docs/frontend-plan.md)). It needs Node.js 20+.
+
+- Pick a model in the sidebar to load it (a banner shows loading progress and load time); or just send a message — the selected model loads automatically.
+- Replies stream in; **Stop** ends generation on the server, **Regenerate** re-runs the last prompt with the currently selected model, and each reply is labelled with the model that wrote it.
+- **Unload** frees the model's memory; **New chat** clears the conversation; the model name in the top bar opens its details.
+- Each message is independent: the models are single-turn, so earlier messages are not sent as context.
+- **Settings** (sliders icon, top right): temperature, top-k, max new tokens, seed (random each time, or fixed), and prompt mode (auto = the model's own, instruct, raw). Saved in the browser.
+- Every request carries a seed, so any reply can be re-run exactly: hover a reply for **Details** (settings, token counts, speed, time to first token, and the exact prompt the model received), **Reproduce**, and **Copy request as JSON** (ready for `/api/chat`).
+- **Inspect prompt** (icon next to Send) previews exactly what the model will receive for your draft and how much of its context window it uses.
+- The **Compare** tab runs the same prompts through several models with identical settings and one shared seed, showing results side by side. Each model loads once and answers every prompt before the next one loads. Prompt lists can be saved as **suites** for re-running against new checkpoints.
+
+Run the API and the frontend dev server side by side:
+
+```powershell
+uvicorn app:app --reload        # terminal 1 (project root)
+cd frontend; npm install         # terminal 2, first time only
+npm run dev                      # then open http://localhost:5173
+```
+
+The dev server forwards `/api` requests to `http://127.0.0.1:8000` (set `BACKEND_URL` to change this).
+
+### Developing without trained models
+
+Create random-weight checkpoints that load and stream like real ones (their output is gibberish). They use a small built-in tokenizer ([dev_tokenizer.py](./dev_tokenizer.py)), so unlike trained checkpoints they work without Hugging Face access:
+
+```powershell
+python scripts/make_dummy_models.py          # creates models/dummy-*.pth
+python scripts/make_dummy_models.py --clean  # deletes them again
+```
+
+Set `DEV_LOAD_DELAY_SECONDS` (e.g. `$env:DEV_LOAD_DELAY_SECONDS = "3"` before starting uvicorn) to slow down model loads enough to see the UI's loading state.
+
+### Tests
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest tests            # backend API (no GPU or network needed)
+cd frontend; npm test             # frontend unit tests
+```
 
 ## Alternative: quick CLI test
 
@@ -124,33 +181,43 @@ To verify generation works without starting the web server:
 python textGenTest.py
 ```
 
-This loads the trained weights and prints the model's response to the prompt `"How are you?"`.
+This loads the newest checkpoint in `models/` (or the one passed as an argument, e.g. `python textGenTest.py models/<name>.pth`) and prints the model's response to the prompt `"How are you?"`.
 
 ## Project structure
 
 ```
-app.py                       # FastAPI server + chat UI
+app.py                       # FastAPI server: model API + streaming chat endpoint
+model_manager.py             # Model registry; keeps one model loaded at a time
+dev_tokenizer.py             # Offline tokenizer used by dummy checkpoints
+checkpoints.py               # models/ paths + checkpoint metadata helpers
 model.py                     # GPT3Model / GPT3Config architecture
 prompt_utils.py               # Shared instruction/response prompt template
 prepare_pretraining_data.py  # (Optional) Stage 1: tokenize a general corpus to pretrain_data/*.bin
 pretrain.py                  # (Optional) Stage 2: pretrain a ~254M-param (or 124M) GPT on pretrain_data/
 gpu_utils.py                 # VRAM probing / micro-batch + gradient-accumulation planning
-train.py                     # Stage 3: fine-tune on Alpaca (from pretrained_weights.pth if present, else from scratch)
+train.py                     # Stage 3: fine-tune on Alpaca (from models/pretrained_weights.pth if present, else from scratch)
 textGenTest.py                # Standalone CLI generation test
 pretrain_data/               # (Optional) tokenized pretraining corpus (generated locally, not in git)
-pretrained_weights.pth       # (Optional) pretrained checkpoint (generated locally, not in git)
-gpt3_trained_weights.pth     # Final fine-tuned weights used by app.py/textGenTest.py (generated locally, not in git)
+models/                      # All checkpoints (generated locally, not in git):
+  pretrained_weights.pth     #   (Optional) pretrain.py base model
+  <RUN_NAME>.pth / .json     #   One per train.py run, plus metadata sidecar
+docs/frontend-plan.md        # Phased plan for the React chat interface
+docs/architecture.md         # Which functions drive each feature; how to extend them
+frontend/                    # React chat interface (Vite + TypeScript + Tailwind)
+scripts/make_dummy_models.py # Random-weight checkpoints for UI/API development
+tests/                       # Backend API tests (pytest)
 requirements.txt             # Python dependencies
 ```
 
 ## Troubleshooting
 
-- **`FileNotFoundError: gpt3_trained_weights.pth`** — run `python train.py` first to generate the weights file.
+- **`Couldn't load the GPT-2 tokenizer, which trained checkpoints need`** — trained checkpoints need the `gpt2` tokenizer, which is downloaded from Hugging Face on first use and then cached (`~/.cache/huggingface`). Connect to the internet once, or copy that cache folder from a machine that has it (e.g. your training machine). Without access, the attempt takes ~45 s to fail while the download is retried. Dummy checkpoints don't need it.
+- **`No models found in models/`** — run `python train.py` first, or move existing `.pth` checkpoints into `models/` and call `POST /api/models/rescan` (or restart the server).
 - **`Program 'uvicorn.exe' failed to run: An Application Control policy has blocked this file`** — a Windows security policy (WDAC/AppLocker/Smart App Control) is blocking the generated `.exe` launcher script. Run `python -m uvicorn app:app --reload` instead, which goes through the already-trusted `python.exe`.
 - **`Warning: You are sending unauthenticated requests to the HF Hub`** — harmless; it just means you're downloading the public `gpt2` tokenizer/Alpaca dataset anonymously. Set `HF_TOKEN` (see above) if you need higher rate limits.
 - **Model ignores your question / rambles about something unrelated** — make sure you retrained after the switch to the Alpaca dataset (see step 4); weights trained on the old TinyStories pipeline don't understand the instruction/response format.
 - **Slow training (`train.py`)** — lower `data_fraction` (e.g. `"5%"`) in [train.py](./train.py).
 - **`CUDA out of memory` (`pretrain.py` / `train.py`)** — batch sizes are auto-probed, so this usually means another program grabbed VRAM mid-run. Close GPU-heavy apps, or raise `VRAM_HEADROOM` (e.g. `0.2`) in [pretrain.py](./pretrain.py). If even a micro-batch of 1 doesn't fit, set `MODEL_PRESET = "gpt2-small"`.
-- **`train.py` fails to load `pretrained_weights.pth` with a shape mismatch** — `pretrain.py` and `train.py` must agree on model architecture; `train.py` reads the architecture from the checkpoint's saved `config` automatically, so this should only happen if the checkpoint is corrupted or from an incompatible version — re-run `pretrain.py` to regenerate it.
+- **`train.py` fails to load `models/pretrained_weights.pth` with a shape mismatch** — `pretrain.py` and `train.py` must agree on model architecture; `train.py` reads the architecture from the checkpoint's saved `config` automatically, so this should only happen if the checkpoint is corrupted or from an incompatible version — re-run `pretrain.py` to regenerate it.
 - **`prepare_pretraining_data.py` is slow or runs out of disk space** — the full OpenWebText download/tokenization needs ~100GB and can take hours; make sure you have the space before starting, and run it on a machine you can leave unattended.
 

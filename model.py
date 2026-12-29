@@ -175,6 +175,19 @@ class GPT3Model(nn.Module):
             yield idx_next
 
 
+def load_checkpoint(path: str, **kwargs):
+    """torch.load with memory-mapping, so tensors are only read from disk when
+    used (pretrain.py checkpoints also hold optimizer state, ~2x the weights,
+    that inference never touches). Falls back to a normal load for files in
+    the pre-zipfile format, which can't be memory-mapped."""
+    try:
+        return torch.load(path, map_location="cpu", mmap=True, **kwargs)
+    except RuntimeError as e:
+        if "mmap" not in str(e):
+            raise
+        return torch.load(path, map_location="cpu", **kwargs)
+
+
 def load_trained_model(path: str, device: str = "cpu") -> GPT3Model:
     """Load weights saved by train.py for inference (app.py, textGenTest.py).
 
@@ -182,7 +195,7 @@ def load_trained_model(path: str, device: str = "cpu") -> GPT3Model:
     architecture is rebuilt to match whatever size was trained. Older files
     were a bare state_dict of the "tiny" model, which is assumed as fallback.
     """
-    ckpt = torch.load(path, map_location="cpu")
+    ckpt = load_checkpoint(path)
     if isinstance(ckpt, dict) and "model" in ckpt and "config" in ckpt:
         cfg = dict(ckpt["config"])
         state_dict = ckpt["model"]

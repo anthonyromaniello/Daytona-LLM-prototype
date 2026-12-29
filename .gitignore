@@ -3,3 +3,6 @@ pretrain_data/
 wandb/
 
 .env
+# Model checkpoints + metadata sidecars (generated locally)
+models/*
+!models/.gitkeep

@@ -48,13 +48,14 @@ import numpy as np
 import gpu_utils  # import before any CUDA use: sets allocator config
 import torch
 
+from checkpoints import PRETRAINED_PATH, build_meta, write_sidecar
 from model import MODEL_PRESETS, GPT3Config, GPT3Model
 
 # -----------------------------------------------------------------------------
 # Configuration -- edit these before running
 # -----------------------------------------------------------------------------
 DATA_DIR = "pretrain_data"  # must match OUTPUT_DIR in prepare_pretraining_data.py
-CHECKPOINT_PATH = "pretrained_weights.pth"  # where we save/resume progress
+CHECKPOINT_PATH = PRETRAINED_PATH  # models/pretrained_weights.pth; save/resume progress
 
 # Model size -- pick one of model.MODEL_PRESETS:
 #   "rtx3070"    ~253M params: 16 blocks, 16 heads, 1024-dim, 1024 context.
@@ -265,13 +266,21 @@ def save_checkpoint(model, optimizer, step, best_val_loss):
       - "step" / "best_val_loss": so a resumed run knows which step number
         to continue from, and what the best validation loss so far was.
     """
+    # "meta" (also written to a .json sidecar) describes the checkpoint for
+    # the chat app's model picker. A base model continues text rather than
+    # following instructions, hence prompt_mode "raw".
+    meta = build_meta(vars(config), "raw", preset=MODEL_PRESET, steps=step,
+                      best_val_loss=best_val_loss)
+    os.makedirs(os.path.dirname(CHECKPOINT_PATH), exist_ok=True)
     torch.save({
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "config": vars(config),
         "step": step,
         "best_val_loss": best_val_loss,
+        "meta": meta,
     }, CHECKPOINT_PATH)
+    write_sidecar(CHECKPOINT_PATH, meta)
 
 
 def main():

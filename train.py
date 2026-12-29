@@ -6,6 +6,12 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 from datasets import load_dataset
 from model import MODEL_PRESETS, GPT3Model, GPT3Config
+from checkpoints import MODELS_DIR, PRETRAINED_PATH, build_meta, write_sidecar
+
+# Each run is saved as models/<RUN_NAME>.pth (plus a .json metadata sidecar),
+# so earlier runs are kept and can be picked in the chat app. Override with
+# the RUN_NAME environment variable; defaults to a timestamp.
+RUN_NAME = os.environ.get("RUN_NAME") or time.strftime("alpaca-%Y%m%d-%H%M%S")
 
 # -----------------------------------------------------------------------------
 # 1. Dataset & Tokenization Setup
@@ -63,7 +69,7 @@ def train():
     print(f"Training on device: {device} ({gpu_utils.describe_gpu()})")
 
     # Hyperparameters
-    pretrained_checkpoint_path = "pretrained_weights.pth"  # from pretrain.py; optional
+    pretrained_checkpoint_path = PRETRAINED_PATH  # from pretrain.py; optional
     resume_from_pretrained = os.path.exists(pretrained_checkpoint_path)
 
     if resume_from_pretrained:
@@ -156,7 +162,12 @@ def train():
     model.train()
     print("Starting training loop... (press Ctrl+C at any time to stop early and save progress)")
 
-    save_path = "gpt3_trained_weights.pth"
+    save_path = os.path.join(MODELS_DIR, f"{RUN_NAME}.pth")
+    if os.path.exists(save_path):
+        raise SystemExit(f"{save_path} already exists; choose a different RUN_NAME.")
+    steps_done = 0
+    last_loss = None
+    interrupted = False
     log_interval = 100
     window_start = time.time()
     try:
@@ -188,6 +199,8 @@ def train():
 
                 scaler.step(optimizer)
                 scaler.update()
+                steps_done += 1
+                last_loss = step_loss
 
                 if step % log_interval == 0:
                     elapsed = time.time() - window_start
@@ -199,15 +212,26 @@ def train():
                     )
     except KeyboardInterrupt:
         print("\nTraining interrupted by user. Saving current weights before exiting...")
+        interrupted = True
 
     # -----------------------------------------------------------------------------
     # 3. Save Trained Weights
     # -----------------------------------------------------------------------------
     # Save the architecture alongside the weights so app.py/textGenTest.py
-    # can rebuild the right model size (see model.load_trained_model).
+    # can rebuild the right model size (see model.load_trained_model), plus
+    # metadata for the chat app's model picker (also written as a sidecar).
     arch = {k: getattr(config, k)
             for k in ("vocab_size", "block_size", "n_layer", "n_head", "n_embd")}
-    torch.save({"model": model.state_dict(), "config": arch}, save_path)
+    meta = build_meta(
+        arch, "instruct",
+        base_checkpoint=pretrained_checkpoint_path if resume_from_pretrained else None,
+        dataset="tatsu-lab/alpaca", data_fraction=data_fraction,
+        learning_rate=learning_rate, steps=steps_done, final_loss=last_loss,
+        interrupted=interrupted,
+    )
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    torch.save({"model": model.state_dict(), "config": arch, "meta": meta}, save_path)
+    write_sidecar(save_path, meta)
     print(f"Model weights saved to '{save_path}'")
 
 if __name__ == "__main__":
